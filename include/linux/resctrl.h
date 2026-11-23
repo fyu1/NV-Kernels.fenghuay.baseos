@@ -795,4 +795,12 @@ int resctrl_arch_set_iommu_closid_rmid(struct iommu_group *group, u32 closid,
 bool resctrl_arch_match_iommu_closid(struct iommu_group *group, u32 closid);
 bool resctrl_arch_match_iommu_closid_rmid(struct iommu_group *group, u32 closid,
 					  u32 rmid);
+
+/*
+ * Label every PASID of a mm that a device has bound. Fails if the mm is not
+ * bound. The clear returns the mm's PASIDs to the device labels.
+ */
+struct mm_struct;
+int resctrl_arch_set_mm_closid_rmid(struct mm_struct *mm, u32 closid, u32 rmid);
+int resctrl_arch_clear_mm_closid_rmid(struct mm_struct *mm);
 #endif /* _RESCTRL_H */

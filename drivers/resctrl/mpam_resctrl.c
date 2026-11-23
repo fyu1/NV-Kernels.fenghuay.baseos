@@ -455,6 +455,29 @@ bool resctrl_arch_match_iommu_closid_rmid(struct iommu_group *group,
 	return (partid == closid) && (rmid == pmg);
 }
 
+int resctrl_arch_set_mm_closid_rmid(struct mm_struct *mm, u32 closid, u32 rmid)
+{
+	u16 partid;
+
+	if (!IS_ENABLED(CONFIG_RESCTRL_IOMMU))
+		return -EOPNOTSUPP;
+
+	if (cdp_enabled)
+		partid = closid << 1;
+	else
+		partid = closid;
+
+	return iommu_sva_set_qos_params(mm, partid, rmid);
+}
+
+int resctrl_arch_clear_mm_closid_rmid(struct mm_struct *mm)
+{
+	if (!IS_ENABLED(CONFIG_RESCTRL_IOMMU))
+		return -EOPNOTSUPP;
+
+	return iommu_sva_clear_qos_params(mm);
+}
+
 struct rdt_resource *resctrl_arch_get_resource(enum resctrl_res_level l)
 {
 	if (l >= RDT_NUM_RESOURCES)

@@ -828,6 +828,160 @@ static bool string_is_iommu_group(char *buf, int *val)
 	return !kstrtoint(buf, 0, val);
 }
 
+/*
+ * mm:<pid> labels written to a group's tasks file. Each entry holds a
+ * reference on the mm, so it survives the process and is cleared when its
+ * group goes away. Protected by rdtgroup_mutex.
+ */
+struct rdt_mm_label {
+	struct list_head	list;
+	struct mm_struct	*mm;
+	struct rdtgroup		*rdtgrp;
+	pid_t			pid;
+};
+
+static LIST_HEAD(rdt_mm_labels);
+
+static struct rdt_mm_label *rdt_find_mm_label(struct mm_struct *mm)
+{
+	struct rdt_mm_label *label;
+
+	list_for_each_entry(label, &rdt_mm_labels, list) {
+		if (label->mm == mm)
+			return label;
+	}
+
+	return NULL;
+}
+
+/* Clear the mm labels of @rdtgrp, or of every group when @rdtgrp is NULL */
+static void rdt_clear_group_mms(struct rdtgroup *rdtgrp)
+{
+	struct rdt_mm_label *label, *tmp;
+
+	if (!IS_ENABLED(CONFIG_RESCTRL_IOMMU))
+		return;
+
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	list_for_each_entry_safe(label, tmp, &rdt_mm_labels, list) {
+		if (rdtgrp && label->rdtgrp != rdtgrp)
+			continue;
+
+		/*
+		 * If the mm is already exiting its PASIDs go with it, so there
+		 * is nothing to clear.
+		 */
+		if (mmget_not_zero(label->mm)) {
+			resctrl_arch_clear_mm_closid_rmid(label->mm);
+			mmput(label->mm);
+		}
+
+		list_del(&label->list);
+		mmdrop(label->mm);
+		kfree(label);
+	}
+}
+
+static void show_rdt_mms(struct rdtgroup *r, struct seq_file *s)
+{
+	struct rdt_mm_label *label;
+
+	if (!IS_ENABLED(CONFIG_RESCTRL_IOMMU))
+		return;
+
+	list_for_each_entry(label, &rdt_mm_labels, list) {
+		if (label->rdtgrp == r)
+			seq_printf(s, "mm:%d\n", label->pid);
+	}
+}
+
+static bool string_is_mm(char *buf, pid_t *pid)
+{
+	int val;
+
+	if (!IS_ENABLED(CONFIG_RESCTRL_IOMMU) ||
+	    !static_branch_unlikely(&resctrl_abi_playground))
+		return false;
+
+	if (strlen(buf) <= strlen("mm:"))
+		return false;
+
+	if (strncmp(buf, "mm:", strlen("mm:")))
+		return false;
+
+	if (kstrtoint(buf + strlen("mm:"), 0, &val))
+		return false;
+
+	*pid = val;
+	return true;
+}
+
+static int rdtgroup_move_mm(pid_t pid, struct rdtgroup *rdtgrp)
+{
+	const struct cred *cred = current_cred();
+	struct rdt_mm_label *label;
+	struct task_struct *tsk;
+	struct mm_struct *mm;
+	int err;
+
+	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID)) {
+		rdt_last_cmd_printf("No permission to move mm of pid %d\n", pid);
+		return -EPERM;
+	}
+
+	rcu_read_lock();
+	tsk = find_task_by_vpid(pid);
+	if (tsk)
+		get_task_struct(tsk);
+	rcu_read_unlock();
+	if (!tsk) {
+		rdt_last_cmd_printf("No task %d\n", pid);
+		return -ESRCH;
+	}
+
+	mm = get_task_mm(tsk);
+	/*
+	 * Any thread of a process resolves to the same mm. Remember the
+	 * thread group id rather than the id the user wrote, which may be a
+	 * thread that later exits.
+	 */
+	pid = task_tgid_vnr(tsk);
+	put_task_struct(tsk);
+	if (!mm) {
+		rdt_last_cmd_printf("Task %d has no mm\n", pid);
+		return -EINVAL;
+	}
+
+	err = resctrl_arch_set_mm_closid_rmid(mm, rdtgrp->closid,
+					      rdtgrp->mon.rmid);
+	if (err) {
+		/* -ENOENT: no device has bound this mm */
+		rdt_last_cmd_printf("Can't label mm of pid %d (error %d)\n",
+				    pid, err);
+		goto out_put_mm;
+	}
+
+	label = rdt_find_mm_label(mm);
+	if (!label) {
+		label = kzalloc_obj(*label);
+		if (!label) {
+			resctrl_arch_clear_mm_closid_rmid(mm);
+			err = -ENOMEM;
+			goto out_put_mm;
+		}
+		label->mm = mm;
+		mmgrab(mm);
+		list_add(&label->list, &rdt_mm_labels);
+	}
+	label->rdtgrp = rdtgrp;
+	label->pid = pid;
+
+out_put_mm:
+	mmput(mm);
+	return err;
+}
+
 static ssize_t rdtgroup_tasks_write(struct kernfs_open_file *of,
 				    char *buf, size_t nbytes, loff_t off)
 {
@@ -837,6 +991,7 @@ static ssize_t rdtgroup_tasks_write(struct kernfs_open_file *of,
 	char *pid_str;
 	int ret = 0;
 	pid_t pid;
+	pid_t mm_pid;
 
 	rdtgrp = rdtgroup_kn_lock_live(of->kn);
 	if (!rdtgrp) {
@@ -853,6 +1008,16 @@ static ssize_t rdtgroup_tasks_write(struct kernfs_open_file *of,
 
 	while (buf && buf[0] != '\0' && buf[0] != '\n') {
 		pid_str = strim(strsep(&buf, ","));
+
+		if (string_is_mm(pid_str, &mm_pid)) {
+			ret = rdtgroup_move_mm(mm_pid, rdtgrp);
+			if (ret) {
+				rdt_last_cmd_printf("Error while processing mm of pid %d\n",
+						    mm_pid);
+				break;
+			}
+			continue;
+		}
 
 		is_iommu = string_is_iommu_group(pid_str, &iommu_group_id);
 		if (is_iommu) {
@@ -945,6 +1110,7 @@ static void show_rdt_tasks(struct rdtgroup *r, struct seq_file *s)
 	rcu_read_unlock();
 
 	show_rdt_iommu(r, s);
+	show_rdt_mms(r, s);
 }
 
 static int rdtgroup_tasks_show(struct kernfs_open_file *of,
@@ -3317,6 +3483,9 @@ static void rmdir_all_sub(void)
 	/* Move all iommu_groups to the default resource group */
 	rdt_move_group_iommus(NULL, &rdtgroup_default);
 
+	/* Return every labelled mm to its device label */
+	rdt_clear_group_mms(NULL);
+
 	list_for_each_entry_safe(rdtgrp, tmp, &rdt_all_groups, rdtgroup_list) {
 		/* Free any child rmids */
 		free_all_child_rdtgrp(rdtgrp);
@@ -4544,6 +4713,9 @@ static int rdtgroup_rmdir_mon(struct rdtgroup *rdtgrp, cpumask_var_t tmpmask)
 	/* Give any iommu_groups back to the parent group */
 	rdt_move_group_iommus(rdtgrp, prdtgrp);
 
+	/* Clear the mm labels of the removed group */
+	rdt_clear_group_mms(rdtgrp);
+
 	/*
 	 * Update per cpu closid/rmid of the moved CPUs first.
 	 * Note: the closid will not change, but the arch code still needs it.
@@ -4596,6 +4768,9 @@ static int rdtgroup_rmdir_ctrl(struct rdtgroup *rdtgrp, cpumask_var_t tmpmask)
 
 	/* Give any iommu_groups back to the default group */
 	rdt_move_group_iommus(rdtgrp, &rdtgroup_default);
+
+	/* Clear the mm labels of the removed group */
+	rdt_clear_group_mms(rdtgrp);
 
 	/* Give any CPUs back to the default group */
 	cpumask_or(&rdtgroup_default.cpu_mask,
