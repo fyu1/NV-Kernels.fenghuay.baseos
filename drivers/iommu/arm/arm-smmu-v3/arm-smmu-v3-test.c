@@ -688,6 +688,46 @@ static void arm_smmu_v3_test_sva_cd_carries_mpam(struct kunit *test)
 				(CTXDESC_CD_5_PARTID | CTXDESC_CD_5_PMG));
 }
 
+#ifdef CONFIG_IOMMU_MM_DATA
+static struct iommu_mm_data sva_iommu_mm = {
+	.qos_set = true,
+	.partition = 0x77,
+	.perf_mon_grp = 0x2,
+};
+static struct mm_struct sva_labelled_mm = {
+	.pgd = (void *)0xdaedbeefdeadbeefULL,
+	.iommu_mm = &sva_iommu_mm,
+};
+
+static void arm_smmu_v3_test_sva_cd_mm_label(struct kunit *test)
+{
+	struct arm_smmu_cd cd;
+	struct arm_smmu_device mpam_smmu = {
+		.features = ARM_SMMU_FEAT_MPAM,
+	};
+	struct arm_smmu_master master = {
+		.smmu = &mpam_smmu,
+		.partid = 0x1234,
+		.pmg = 0x5a,
+	};
+
+	/* An mm label overrides the device label for its PASIDs */
+	arm_smmu_make_sva_cd(&cd, &master, &sva_labelled_mm, 1997);
+	KUNIT_EXPECT_EQ(test, 0x77,
+			FIELD_GET(CTXDESC_CD_5_PARTID, le64_to_cpu(cd.data[5])));
+	KUNIT_EXPECT_EQ(test, 0x2,
+			FIELD_GET(CTXDESC_CD_5_PMG, le64_to_cpu(cd.data[5])));
+
+	/* Clearing the mm label falls back to the device label */
+	sva_iommu_mm.qos_set = false;
+	arm_smmu_make_sva_cd(&cd, &master, &sva_labelled_mm, 1997);
+	KUNIT_EXPECT_EQ(test, 0x1234,
+			FIELD_GET(CTXDESC_CD_5_PARTID, le64_to_cpu(cd.data[5])));
+	KUNIT_EXPECT_EQ(test, 0x5a,
+			FIELD_GET(CTXDESC_CD_5_PMG, le64_to_cpu(cd.data[5])));
+}
+#endif
+
 static void arm_smmu_v3_write_cd_test_sva_clear(struct kunit *test)
 {
 	struct arm_smmu_cd cd = {};
@@ -873,6 +913,9 @@ static struct kunit_case arm_smmu_v3_test_cases[] = {
 	KUNIT_CASE(arm_smmu_v3_test_cdtable_ste_keeps_mpam),
 	KUNIT_CASE(arm_smmu_v3_test_ste_used_covers_mpam),
 	KUNIT_CASE(arm_smmu_v3_test_sva_cd_carries_mpam),
+#ifdef CONFIG_IOMMU_MM_DATA
+	KUNIT_CASE(arm_smmu_v3_test_sva_cd_mm_label),
+#endif
 	KUNIT_CASE(arm_smmu_v3_write_cd_test_sva_clear),
 	KUNIT_CASE(arm_smmu_v3_write_cd_test_sva_release),
 	KUNIT_CASE(arm_smmu_v3_invs_test),

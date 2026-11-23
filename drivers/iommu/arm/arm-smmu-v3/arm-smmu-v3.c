@@ -1646,19 +1646,59 @@ void arm_smmu_write_cd_entry(struct arm_smmu_master *master, int ssid,
 
 /*
  * With STE.S1MPAM == 1 the PARTID/PMG of translated transactions come from
- * the CD rather than the STE, so every CD must carry a label. Seed it from the
- * master, which holds the label of its IOMMU group.
+ * the CD rather than the STE, so every CD must carry a label. A PASID of an
+ * mm that has its own QoS label uses that label; everything else uses the
+ * label of the master's IOMMU group.
  */
-void arm_smmu_make_cd_mpam(struct arm_smmu_cd *target,
-			   struct arm_smmu_master *master)
+static void arm_smmu_cd_mpam_label(struct arm_smmu_master *master,
+				   struct mm_struct *mm, u16 *partid, u8 *pmg)
 {
+	*partid = master->partid;
+	*pmg = master->pmg;
+
+#ifdef CONFIG_IOMMU_MM_DATA
+	if (mm && mm->iommu_mm && READ_ONCE(mm->iommu_mm->qos_set)) {
+		*partid = READ_ONCE(mm->iommu_mm->partition);
+		*pmg = READ_ONCE(mm->iommu_mm->perf_mon_grp);
+	}
+#endif
+}
+
+void arm_smmu_make_cd_mpam(struct arm_smmu_cd *target,
+			   struct arm_smmu_master *master, struct mm_struct *mm)
+{
+	u16 partid;
+	u8 pmg;
+
 	if (!(master->smmu->features & ARM_SMMU_FEAT_MPAM))
 		return;
 
-	target->data[5] = cpu_to_le64(FIELD_PREP(CTXDESC_CD_5_PARTID,
-						 master->partid) |
-				      FIELD_PREP(CTXDESC_CD_5_PMG,
-						 master->pmg));
+	arm_smmu_cd_mpam_label(master, mm, &partid, &pmg);
+	target->data[5] = cpu_to_le64(FIELD_PREP(CTXDESC_CD_5_PARTID, partid) |
+				      FIELD_PREP(CTXDESC_CD_5_PMG, pmg));
+}
+
+/*
+ * Re-label a live CD. Only dword 5 is changed, the rest of the CD is copied
+ * as it is, so this can run alongside mm_release() which changes the CD's
+ * translation. The caller must hold the devices_lock of the CD's domain.
+ */
+void arm_smmu_sync_cd_mpam(struct arm_smmu_master *master, ioasid_t ssid,
+			   struct mm_struct *mm)
+{
+	struct arm_smmu_cd *cdptr;
+	struct arm_smmu_cd target;
+
+	if (!(master->smmu->features & ARM_SMMU_FEAT_MPAM))
+		return;
+
+	cdptr = arm_smmu_get_cd_ptr(master, ssid);
+	if (!cdptr || !(cdptr->data[0] & cpu_to_le64(CTXDESC_CD_0_V)))
+		return;
+
+	target = *cdptr;
+	arm_smmu_make_cd_mpam(&target, master, mm);
+	arm_smmu_write_cd_entry(master, ssid, cdptr, &target);
 }
 
 void arm_smmu_make_s1_cd(struct arm_smmu_cd *target,
@@ -1702,7 +1742,7 @@ void arm_smmu_make_s1_cd(struct arm_smmu_cd *target,
 				      CTXDESC_CD_1_TTB0_MASK);
 	target->data[3] = cpu_to_le64(pgtbl_cfg->arm_lpae_s1_cfg.mair);
 
-	arm_smmu_make_cd_mpam(target, master);
+	arm_smmu_make_cd_mpam(target, master, NULL);
 }
 EXPORT_SYMBOL_IF_KUNIT(arm_smmu_make_s1_cd);
 
@@ -3360,6 +3400,7 @@ static void arm_smmu_remove_master_domain(struct arm_smmu_master *master,
 						    ssid, nested_ats_flush);
 	if (master_domain) {
 		list_del(&master_domain->devices_elm);
+		list_del(&master_domain->master_elm);
 		if (master->ats_enabled)
 			atomic_dec(&smmu_domain->nr_ats_masters);
 	}
@@ -3610,6 +3651,7 @@ int arm_smmu_attach_prepare(struct arm_smmu_attach_state *state,
 		if (state->ats_enabled)
 			atomic_inc(&smmu_domain->nr_ats_masters);
 		list_add(&master_domain->devices_elm, &smmu_domain->devices);
+		list_add(&master_domain->master_elm, &master->master_domains);
 		spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
 
 		arm_smmu_install_new_domain_invs(state);
@@ -4296,6 +4338,7 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 
 	master->dev = dev;
 	master->smmu = smmu;
+	INIT_LIST_HEAD(&master->master_domains);
 	dev_iommu_priv_set(dev, master);
 
 	ret = arm_smmu_insert_master(smmu, master);
@@ -4450,47 +4493,36 @@ static int arm_smmu_def_domain_type(struct device *dev)
 
 /*
  * STE.S1MPAM == 1 makes the SMMU take PARTID/PMG from the CD for every
- * translated transaction, so a change of the master's label has to be pushed
- * into all of the CDs that are live. Called with the iommu_group mutex held.
+ * translated transaction, so a change of the group label has to reach every
+ * CD this master uses. Those are the CDs of the domains bound to the master.
+ * Called with the iommu_group mutex held, after master->partid/pmg are set.
  */
-static void arm_smmu_master_set_cds_mpam(struct arm_smmu_master *master,
-					 u16 partid, u8 pmg)
+static void arm_smmu_master_set_cds_mpam(struct arm_smmu_master *master)
 {
-	struct arm_smmu_ctx_desc_cfg *cd_table = &master->cd_table;
-	const u64 mask = CTXDESC_CD_5_PARTID | CTXDESC_CD_5_PMG;
-	u64 val = FIELD_PREP(CTXDESC_CD_5_PARTID, partid) |
-		  FIELD_PREP(CTXDESC_CD_5_PMG, pmg);
-	unsigned int max_ssids, ssid;
+	struct arm_smmu_master_domain *master_domain;
 
 	iommu_group_mutex_assert(master->dev);
 
-	if (!arm_smmu_cdtab_allocated(cd_table))
-		return;
+	list_for_each_entry(master_domain, &master->master_domains, master_elm) {
+		struct arm_smmu_domain *smmu_domain =
+			to_smmu_domain_devices(master_domain->domain);
+		struct mm_struct *mm = NULL;
+		unsigned long flags;
+		ioasid_t ssid;
 
-	/* Serialise against ASID changes that rewrite whole CDs */
-	mutex_lock(&arm_smmu_asid_lock);
-	max_ssids = 1U << cd_table->s1cdmax;
-	for (ssid = 0; ssid < max_ssids; ssid++) {
-		struct arm_smmu_cd *cdptr;
-		struct arm_smmu_cd target;
-
-		if (cd_table->s1fmt != STRTAB_STE_0_S1FMT_LINEAR &&
-		    !cd_table->l2.l2ptrs[arm_smmu_cdtab_l1_idx(ssid)]) {
-			/* Skip the whole unallocated L2 table */
-			ssid |= CTXDESC_L2_ENTRIES - 1;
-			continue;
-		}
-
-		cdptr = arm_smmu_get_cd_ptr(master, ssid);
-		if (!cdptr || !(cdptr->data[0] & cpu_to_le64(CTXDESC_CD_0_V)))
+		/* Nested domains use the guest's CDs, which we do not own */
+		if (!smmu_domain || smmu_domain->stage == ARM_SMMU_DOMAIN_S2)
 			continue;
 
-		target = *cdptr;
-		target.data[5] = cpu_to_le64((le64_to_cpu(target.data[5]) &
-					      ~mask) | val);
-		arm_smmu_write_cd_entry(master, ssid, cdptr, &target);
+		if (smmu_domain->stage == ARM_SMMU_DOMAIN_SVA)
+			mm = smmu_domain->domain.mm;
+		ssid = master_domain->ssid == IOMMU_NO_PASID ?
+			       0 : master_domain->ssid;
+
+		spin_lock_irqsave(&smmu_domain->devices_lock, flags);
+		arm_smmu_sync_cd_mpam(master, ssid, mm);
+		spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
 	}
-	mutex_unlock(&arm_smmu_asid_lock);
 }
 
 static int arm_smmu_group_set_mpam(struct device *dev, u16 partid,
@@ -4537,7 +4569,7 @@ static int arm_smmu_group_set_mpam(struct device *dev, u16 partid,
 
 	arm_smmu_cmdq_batch_submit(smmu, &cmds);
 
-	arm_smmu_master_set_cds_mpam(master, partid, pmg);
+	arm_smmu_master_set_cds_mpam(master);
 
 	return 0;
 }

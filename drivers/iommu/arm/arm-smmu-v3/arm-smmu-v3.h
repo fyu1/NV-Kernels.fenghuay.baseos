@@ -1048,6 +1048,8 @@ struct arm_smmu_master {
 	unsigned int			iopf_refcount;
 	u16				partid;
 	u8				pmg;
+	/* struct arm_smmu_master_domain, locked by the iommu_group mutex */
+	struct list_head		master_domains;
 };
 
 /* SMMU private data for an IOMMU domain */
@@ -1137,6 +1139,8 @@ struct arm_smmu_invs *arm_smmu_invs_purge(struct arm_smmu_invs *invs);
 
 struct arm_smmu_master_domain {
 	struct list_head devices_elm;
+	/* Linked on master->master_domains, protected by the group mutex */
+	struct list_head master_elm;
 	struct arm_smmu_master *master;
 	/*
 	 * For nested domains the master_domain is threaded onto the S2 parent,
@@ -1177,7 +1181,9 @@ void arm_smmu_make_s1_cd(struct arm_smmu_cd *target,
 			 struct arm_smmu_master *master,
 			 struct arm_smmu_domain *smmu_domain);
 void arm_smmu_make_cd_mpam(struct arm_smmu_cd *target,
-			   struct arm_smmu_master *master);
+			   struct arm_smmu_master *master, struct mm_struct *mm);
+void arm_smmu_sync_cd_mpam(struct arm_smmu_master *master, ioasid_t ssid,
+			   struct mm_struct *mm);
 void arm_smmu_write_cd_entry(struct arm_smmu_master *master, int ssid,
 			     struct arm_smmu_cd *cdptr,
 			     const struct arm_smmu_cd *target);

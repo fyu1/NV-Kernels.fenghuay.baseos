@@ -122,7 +122,7 @@ void arm_smmu_make_sva_cd(struct arm_smmu_cd *target,
 	 */
 	target->data[3] = cpu_to_le64(read_sysreg(mair_el1));
 
-	arm_smmu_make_cd_mpam(target, master);
+	arm_smmu_make_cd_mpam(target, master, mm);
 
 	/*
 	 * Note that we don't bother with S1PIE on the SMMU, we just rely on
@@ -312,8 +312,27 @@ static void arm_smmu_sva_domain_free(struct iommu_domain *domain)
 	mmu_notifier_put(&smmu_domain->mmu_notifier);
 }
 
+/*
+ * The mm's QoS label changed: re-label the CD of every master bound to this
+ * domain. The label is published before this is called, so the CD writes
+ * below pick it up.
+ */
+static void arm_smmu_sva_sync_qos_params(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+	struct arm_smmu_master_domain *master_domain;
+	unsigned long flags;
+
+	spin_lock_irqsave(&smmu_domain->devices_lock, flags);
+	list_for_each_entry(master_domain, &smmu_domain->devices, devices_elm)
+		arm_smmu_sync_cd_mpam(master_domain->master, master_domain->ssid,
+				      domain->mm);
+	spin_unlock_irqrestore(&smmu_domain->devices_lock, flags);
+}
+
 static const struct iommu_domain_ops arm_smmu_sva_domain_ops = {
 	.set_dev_pasid		= arm_smmu_sva_set_dev_pasid,
+	.sync_sva_qos_params	= arm_smmu_sva_sync_qos_params,
 	.free			= arm_smmu_sva_domain_free
 };
 
