@@ -793,6 +793,11 @@ struct iommu_domain_ops {
 			  struct iommu_domain *old);
 	int (*set_dev_pasid)(struct iommu_domain *domain, struct device *dev,
 			     ioasid_t pasid, struct iommu_domain *old);
+	/*
+	 * Re-label every PASID of an SVA domain after the mm's QoS label
+	 * changed. Called with iommu_sva_lock held.
+	 */
+	void (*sync_sva_qos_params)(struct iommu_domain *domain);
 
 	int (*map_pages)(struct iommu_domain *domain, unsigned long iova,
 			 phys_addr_t paddr, size_t pgsize, size_t pgcount,
@@ -1182,6 +1187,14 @@ struct iommu_mm_data {
 	struct mm_struct	*mm;
 	struct list_head	sva_domains;
 	struct list_head	mm_list_elm;
+	/*
+	 * Optional QoS label for the mm's PASIDs. When qos_set is false the
+	 * PASIDs take the label of the device (see iommu_group_set_qos_params()).
+	 * Protected by iommu_sva_lock.
+	 */
+	u16			partition;
+	u8			perf_mon_grp;
+	bool			qos_set;
 };
 
 int iommu_fwspec_init(struct device *dev, struct fwnode_handle *iommu_fwnode);
@@ -1706,6 +1719,9 @@ struct iommu_sva *iommu_sva_bind_device(struct device *dev,
 void iommu_sva_unbind_device(struct iommu_sva *handle);
 u32 iommu_sva_get_pasid(struct iommu_sva *handle);
 void iommu_sva_invalidate_kva_range(unsigned long start, unsigned long end);
+int iommu_sva_set_qos_params(struct mm_struct *mm, u16 partition, u8 perf_mon_grp);
+int iommu_sva_clear_qos_params(struct mm_struct *mm);
+int iommu_sva_get_qos_params(struct mm_struct *mm, u16 *partition, u8 *perf_mon_grp);
 #else
 static inline struct iommu_sva *
 iommu_sva_bind_device(struct device *dev, struct mm_struct *mm)
@@ -1731,6 +1747,20 @@ static inline u32 mm_get_enqcmd_pasid(struct mm_struct *mm)
 
 static inline void mm_pasid_drop(struct mm_struct *mm) {}
 static inline void iommu_sva_invalidate_kva_range(unsigned long start, unsigned long end) {}
+static inline int iommu_sva_set_qos_params(struct mm_struct *mm, u16 partition,
+					   u8 perf_mon_grp)
+{
+	return -ENODEV;
+}
+static inline int iommu_sva_clear_qos_params(struct mm_struct *mm)
+{
+	return -ENODEV;
+}
+static inline int iommu_sva_get_qos_params(struct mm_struct *mm, u16 *partition,
+					   u8 *perf_mon_grp)
+{
+	return -ENODEV;
+}
 #endif /* CONFIG_IOMMU_SVA */
 
 #ifdef CONFIG_IOMMU_IOPF

@@ -204,6 +204,99 @@ u32 iommu_sva_get_pasid(struct iommu_sva *handle)
 }
 EXPORT_SYMBOL_GPL(iommu_sva_get_pasid);
 
+static int iommu_sva_update_qos_params(struct mm_struct *mm, bool set,
+				       u16 partition, u8 perf_mon_grp)
+{
+	struct iommu_mm_data *iommu_mm;
+	struct iommu_domain *domain;
+	int ret = 0;
+
+	mutex_lock(&iommu_sva_lock);
+	iommu_mm = mm->iommu_mm;
+	if (!iommu_mm) {
+		/* No device has bound this mm, so there is no PASID to label */
+		ret = -ENOENT;
+		goto out_unlock;
+	}
+
+	list_for_each_entry(domain, &iommu_mm->sva_domains, next) {
+		if (!domain->ops->sync_sva_qos_params) {
+			ret = -EOPNOTSUPP;
+			goto out_unlock;
+		}
+	}
+
+	/*
+	 * Publish the label before re-labelling the CDs: the driver reads it
+	 * under its own devices_lock, so any CD write that happens after this
+	 * point picks up the new value.
+	 */
+	WRITE_ONCE(iommu_mm->partition, partition);
+	WRITE_ONCE(iommu_mm->perf_mon_grp, perf_mon_grp);
+	WRITE_ONCE(iommu_mm->qos_set, set);
+
+	list_for_each_entry(domain, &iommu_mm->sva_domains, next)
+		domain->ops->sync_sva_qos_params(domain);
+
+out_unlock:
+	mutex_unlock(&iommu_sva_lock);
+	return ret;
+}
+
+/**
+ * iommu_sva_set_qos_params() - Label all PASIDs of a bound mm
+ * @mm: the mm, the caller must hold a reference to mm_users
+ * @partition: the partition label for the mm's DMA
+ * @perf_mon_grp: the performance monitoring label for the mm's DMA
+ *
+ * The label is kept on the mm, so it also applies to devices bound later.
+ * Return: 0 on success, -ENOENT if no device has bound the mm, -EOPNOTSUPP if
+ * the IOMMU driver cannot label SVA PASIDs.
+ */
+int iommu_sva_set_qos_params(struct mm_struct *mm, u16 partition, u8 perf_mon_grp)
+{
+	return iommu_sva_update_qos_params(mm, true, partition, perf_mon_grp);
+}
+EXPORT_SYMBOL_NS_GPL(iommu_sva_set_qos_params, "IOMMUFD_INTERNAL");
+
+/**
+ * iommu_sva_clear_qos_params() - Return an mm's PASIDs to the device labels
+ * @mm: the mm, the caller must hold a reference to mm_users
+ *
+ * Return: 0 on success, or an error as for iommu_sva_set_qos_params().
+ */
+int iommu_sva_clear_qos_params(struct mm_struct *mm)
+{
+	return iommu_sva_update_qos_params(mm, false, 0, 0);
+}
+EXPORT_SYMBOL_NS_GPL(iommu_sva_clear_qos_params, "IOMMUFD_INTERNAL");
+
+/**
+ * iommu_sva_get_qos_params() - Read the explicit QoS label of an mm
+ * @mm: the mm
+ * @partition: returns the partition label
+ * @perf_mon_grp: returns the performance monitoring label
+ *
+ * Return: 0 if the mm has an explicit label, -ENOENT if it has none or is not
+ * bound to a device.
+ */
+int iommu_sva_get_qos_params(struct mm_struct *mm, u16 *partition, u8 *perf_mon_grp)
+{
+	struct iommu_mm_data *iommu_mm;
+	int ret = -ENOENT;
+
+	mutex_lock(&iommu_sva_lock);
+	iommu_mm = mm->iommu_mm;
+	if (iommu_mm && iommu_mm->qos_set) {
+		*partition = iommu_mm->partition;
+		*perf_mon_grp = iommu_mm->perf_mon_grp;
+		ret = 0;
+	}
+	mutex_unlock(&iommu_sva_lock);
+	return ret;
+}
+EXPORT_SYMBOL_NS_GPL(iommu_sva_get_qos_params, "IOMMUFD_INTERNAL");
+
 void mm_pasid_drop(struct mm_struct *mm)
 {
 	struct iommu_mm_data *iommu_mm = mm->iommu_mm;
