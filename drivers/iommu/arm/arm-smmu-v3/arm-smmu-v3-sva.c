@@ -122,6 +122,8 @@ void arm_smmu_make_sva_cd(struct arm_smmu_cd *target,
 	 */
 	target->data[3] = cpu_to_le64(read_sysreg(mair_el1));
 
+	arm_smmu_make_cd_mpam(target, master);
+
 	/*
 	 * Note that we don't bother with S1PIE on the SMMU, we just rely on
 	 * our default encoding scheme matching direct permissions anyway.

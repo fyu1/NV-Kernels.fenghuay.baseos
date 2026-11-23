@@ -636,6 +636,9 @@ static void arm_smmu_v3_test_cdtable_ste_keeps_mpam(struct kunit *test)
 			FIELD_GET(STRTAB_STE_4_PARTID, le64_to_cpu(ste.data[4])));
 	KUNIT_EXPECT_EQ(test, 0x5a,
 			FIELD_GET(STRTAB_STE_5_PMG, le64_to_cpu(ste.data[5])));
+	/* The CDs carry the label, so S1MPAM must be set */
+	KUNIT_EXPECT_TRUE(test,
+			  le64_to_cpu(ste.data[1]) & STRTAB_STE_1_S1MPAM);
 }
 
 static void arm_smmu_v3_test_ste_used_covers_mpam(struct kunit *test)
@@ -645,6 +648,7 @@ static void arm_smmu_v3_test_ste_used_covers_mpam(struct kunit *test)
 
 	arm_smmu_test_make_cdtable_ste(&ste, STRTAB_STE_1_S1DSS_SSID0,
 				       fake_cdtab_dma_addr, 0);
+	ste.data[1] |= cpu_to_le64(STRTAB_STE_1_S1MPAM);
 	ste.data[4] = cpu_to_le64(FIELD_PREP(STRTAB_STE_4_PARTID, 0x11));
 	ste.data[5] = cpu_to_le64(FIELD_PREP(STRTAB_STE_5_PMG, 0x7));
 
@@ -654,6 +658,34 @@ static void arm_smmu_v3_test_ste_used_covers_mpam(struct kunit *test)
 			le64_to_cpu(used[4]) & STRTAB_STE_4_PARTID);
 	KUNIT_EXPECT_EQ(test, STRTAB_STE_5_PMG,
 			le64_to_cpu(used[5]) & STRTAB_STE_5_PMG);
+	KUNIT_EXPECT_EQ(test, STRTAB_STE_1_S1MPAM,
+			le64_to_cpu(used[1]) & STRTAB_STE_1_S1MPAM);
+}
+
+static void arm_smmu_v3_test_sva_cd_carries_mpam(struct kunit *test)
+{
+	struct arm_smmu_cd cd;
+	__le64 used[NUM_ENTRY_QWORDS] = {};
+	struct arm_smmu_device mpam_smmu = {
+		.features = ARM_SMMU_FEAT_MPAM,
+	};
+	struct arm_smmu_master master = {
+		.smmu = &mpam_smmu,
+		.partid = 0xabcd,
+		.pmg = 0x3c,
+	};
+
+	arm_smmu_make_sva_cd(&cd, &master, &sva_mm, 1997);
+
+	KUNIT_EXPECT_EQ(test, 0xabcd,
+			FIELD_GET(CTXDESC_CD_5_PARTID, le64_to_cpu(cd.data[5])));
+	KUNIT_EXPECT_EQ(test, 0x3c,
+			FIELD_GET(CTXDESC_CD_5_PMG, le64_to_cpu(cd.data[5])));
+
+	arm_smmu_get_cd_used(cd.data, used);
+	KUNIT_EXPECT_EQ(test, CTXDESC_CD_5_PARTID | CTXDESC_CD_5_PMG,
+			le64_to_cpu(used[5]) &
+				(CTXDESC_CD_5_PARTID | CTXDESC_CD_5_PMG));
 }
 
 static void arm_smmu_v3_write_cd_test_sva_clear(struct kunit *test)
@@ -840,6 +872,7 @@ static struct kunit_case arm_smmu_v3_test_cases[] = {
 	KUNIT_CASE(arm_smmu_v3_write_ste_test_nested_s1bypass_to_s1dssbypass),
 	KUNIT_CASE(arm_smmu_v3_test_cdtable_ste_keeps_mpam),
 	KUNIT_CASE(arm_smmu_v3_test_ste_used_covers_mpam),
+	KUNIT_CASE(arm_smmu_v3_test_sva_cd_carries_mpam),
 	KUNIT_CASE(arm_smmu_v3_write_cd_test_sva_clear),
 	KUNIT_CASE(arm_smmu_v3_write_cd_test_sva_release),
 	KUNIT_CASE(arm_smmu_v3_invs_test),

@@ -384,6 +384,10 @@ static inline unsigned int arm_smmu_cdtab_l2_idx(unsigned int ssid)
 #define CTXDESC_CD_1_HAFT		(1UL << 3)
 #define CTXDESC_CD_1_TTB0_MASK		GENMASK_ULL(51, 4)
 
+/* CD.PARTID [367:352] and CD.PMG [375:368]; only used when STE.S1MPAM == 1 */
+#define CTXDESC_CD_5_PARTID		GENMASK_ULL(47, 32)
+#define CTXDESC_CD_5_PMG		GENMASK_ULL(55, 48)
+
 /*
  * When the SMMU only supports linear context descriptor tables, pick a
  * reasonable size limit (64kB).
@@ -1172,6 +1176,8 @@ struct arm_smmu_cd *arm_smmu_get_cd_ptr(struct arm_smmu_master *master,
 void arm_smmu_make_s1_cd(struct arm_smmu_cd *target,
 			 struct arm_smmu_master *master,
 			 struct arm_smmu_domain *smmu_domain);
+void arm_smmu_make_cd_mpam(struct arm_smmu_cd *target,
+			   struct arm_smmu_master *master);
 void arm_smmu_write_cd_entry(struct arm_smmu_master *master, int ssid,
 			     struct arm_smmu_cd *cdptr,
 			     const struct arm_smmu_cd *target);

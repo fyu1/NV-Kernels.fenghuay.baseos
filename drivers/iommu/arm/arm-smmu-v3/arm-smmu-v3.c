@@ -1264,7 +1264,8 @@ void arm_smmu_get_ste_used(const __le64 *ent, __le64 *used_bits)
 			cpu_to_le64(STRTAB_STE_1_S1DSS | STRTAB_STE_1_S1CIR |
 				    STRTAB_STE_1_S1COR | STRTAB_STE_1_S1CSH |
 				    STRTAB_STE_1_S1STALLD | STRTAB_STE_1_STRW |
-				    STRTAB_STE_1_EATS | STRTAB_STE_1_MEV);
+				    STRTAB_STE_1_EATS | STRTAB_STE_1_MEV |
+				    STRTAB_STE_1_S1MPAM);
 		used_bits[2] |= cpu_to_le64(STRTAB_STE_2_S2VMID);
 
 		/*
@@ -1643,6 +1644,23 @@ void arm_smmu_write_cd_entry(struct arm_smmu_master *master, int ssid,
 	arm_smmu_write_entry(&cd_writer.writer, cdptr->data, target->data);
 }
 
+/*
+ * With STE.S1MPAM == 1 the PARTID/PMG of translated transactions come from
+ * the CD rather than the STE, so every CD must carry a label. Seed it from the
+ * master, which holds the label of its IOMMU group.
+ */
+void arm_smmu_make_cd_mpam(struct arm_smmu_cd *target,
+			   struct arm_smmu_master *master)
+{
+	if (!(master->smmu->features & ARM_SMMU_FEAT_MPAM))
+		return;
+
+	target->data[5] = cpu_to_le64(FIELD_PREP(CTXDESC_CD_5_PARTID,
+						 master->partid) |
+				      FIELD_PREP(CTXDESC_CD_5_PMG,
+						 master->pmg));
+}
+
 void arm_smmu_make_s1_cd(struct arm_smmu_cd *target,
 			 struct arm_smmu_master *master,
 			 struct arm_smmu_domain *smmu_domain)
@@ -1683,6 +1701,8 @@ void arm_smmu_make_s1_cd(struct arm_smmu_cd *target,
 	target->data[1] = cpu_to_le64(pgtbl_cfg->arm_lpae_s1_cfg.ttbr &
 				      CTXDESC_CD_1_TTB0_MASK);
 	target->data[3] = cpu_to_le64(pgtbl_cfg->arm_lpae_s1_cfg.mair);
+
+	arm_smmu_make_cd_mpam(target, master);
 }
 EXPORT_SYMBOL_IF_KUNIT(arm_smmu_make_s1_cd);
 
@@ -1948,6 +1968,16 @@ void arm_smmu_make_cdtable_ste(struct arm_smmu_ste *target,
 		target->data[2] =
 			cpu_to_le64(FIELD_PREP(STRTAB_STE_2_S2VMID, 0));
 	}
+
+	/*
+	 * Let each CD carry its own PARTID/PMG (CD.PARTID/CD.PMG) so that the
+	 * PASIDs of an mm can be labelled independently of the RID. Every CD
+	 * built for this master is seeded with master->partid/pmg, and
+	 * STE.PARTID/PMG still label transactions that do not use a CD (S1DSS
+	 * bypass).
+	 */
+	if (smmu->features & ARM_SMMU_FEAT_MPAM)
+		target->data[1] |= cpu_to_le64(STRTAB_STE_1_S1MPAM);
 
 	arm_smmu_make_ste_mpam(target, master);
 }
@@ -4418,6 +4448,51 @@ static int arm_smmu_def_domain_type(struct device *dev)
 	return 0;
 }
 
+/*
+ * STE.S1MPAM == 1 makes the SMMU take PARTID/PMG from the CD for every
+ * translated transaction, so a change of the master's label has to be pushed
+ * into all of the CDs that are live. Called with the iommu_group mutex held.
+ */
+static void arm_smmu_master_set_cds_mpam(struct arm_smmu_master *master,
+					 u16 partid, u8 pmg)
+{
+	struct arm_smmu_ctx_desc_cfg *cd_table = &master->cd_table;
+	const u64 mask = CTXDESC_CD_5_PARTID | CTXDESC_CD_5_PMG;
+	u64 val = FIELD_PREP(CTXDESC_CD_5_PARTID, partid) |
+		  FIELD_PREP(CTXDESC_CD_5_PMG, pmg);
+	unsigned int max_ssids, ssid;
+
+	iommu_group_mutex_assert(master->dev);
+
+	if (!arm_smmu_cdtab_allocated(cd_table))
+		return;
+
+	/* Serialise against ASID changes that rewrite whole CDs */
+	mutex_lock(&arm_smmu_asid_lock);
+	max_ssids = 1U << cd_table->s1cdmax;
+	for (ssid = 0; ssid < max_ssids; ssid++) {
+		struct arm_smmu_cd *cdptr;
+		struct arm_smmu_cd target;
+
+		if (cd_table->s1fmt != STRTAB_STE_0_S1FMT_LINEAR &&
+		    !cd_table->l2.l2ptrs[arm_smmu_cdtab_l1_idx(ssid)]) {
+			/* Skip the whole unallocated L2 table */
+			ssid |= CTXDESC_L2_ENTRIES - 1;
+			continue;
+		}
+
+		cdptr = arm_smmu_get_cd_ptr(master, ssid);
+		if (!cdptr || !(cdptr->data[0] & cpu_to_le64(CTXDESC_CD_0_V)))
+			continue;
+
+		target = *cdptr;
+		target.data[5] = cpu_to_le64((le64_to_cpu(target.data[5]) &
+					      ~mask) | val);
+		arm_smmu_write_cd_entry(master, ssid, cdptr, &target);
+	}
+	mutex_unlock(&arm_smmu_asid_lock);
+}
+
 static int arm_smmu_group_set_mpam(struct device *dev, u16 partid,
 				   u8 pmg)
 {
@@ -4461,6 +4536,8 @@ static int arm_smmu_group_set_mpam(struct device *dev, u16 partid,
 	master->pmg = pmg;
 
 	arm_smmu_cmdq_batch_submit(smmu, &cmds);
+
+	arm_smmu_master_set_cds_mpam(master, partid, pmg);
 
 	return 0;
 }
