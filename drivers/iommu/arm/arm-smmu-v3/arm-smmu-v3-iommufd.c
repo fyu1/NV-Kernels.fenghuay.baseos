@@ -95,6 +95,7 @@ static void arm_smmu_make_nested_domain_ste(
 	case STRTAB_STE_0_CFG_ABORT:
 	default:
 		arm_smmu_make_abort_ste(target);
+		arm_smmu_make_ste_mpam(target, master);
 		break;
 	}
 }
