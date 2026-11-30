@@ -197,6 +197,22 @@ Similar to scx_simple, in limited scenarios, this scheduler can perform
 reasonably well on single socket-socket systems with a unified L3 cache and show
 significantly lowered hierarchical scheduling overhead.
 
+## scx_mbw
+
+A memory bandwidth aware scheduler for Arm MPAM systems. Userspace samples the
+`mbm_total_bytes` MBWU counters of resctrl control groups for each monitoring
+domain, including CPU-less NUMA nodes exposed as `mon_NODE_XX`, and compares
+them against per-group bandwidth budgets. Groups over budget get a lower cap on
+the number of CPUs they may occupy at once, which the BPF side enforces by
+classifying tasks with their MPAM PARTID. This complements MBW_MAX: CPUs that
+would only stall on a saturated memory system run other work instead. The
+x86 RDT CLOSID is used on x86.
+
+For example, to keep the `batch` group under 8 GiB/s in total and under
+2 GiB/s on NUMA node 2:
+
+    # scx_mbw -b batch=8192 -b batch@NODE_02=2048
+
 
 # Troubleshooting
 
